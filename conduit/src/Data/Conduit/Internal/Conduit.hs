@@ -1215,12 +1215,12 @@ infixr 0 =$$+-
 -- @
 -- main :: IO ()
 -- main = do
---     let src = mapM_ yield [1..3 :: Int]
---         conduit1 = CL.map (+1)
---         conduit2 = CL.concatMap (replicate 2)
+--     let src = yieldMany [1..3 :: Int]
+--         conduit1 = mapC (+1)
+--         conduit2 = concatMapC (replicate 2)
 --         conduit = getZipConduit $ ZipConduit conduit1 <* ZipConduit conduit2
---         sink = CL.mapM_ print
---     src $$ conduit =$ sink
+--         sink = mapM_C print
+--     runConduit $ src .| conduit .| sink
 -- @
 --
 -- It will produce the output: 2, 1, 1, 3, 2, 2, 4, 3, 3
