@@ -89,7 +89,7 @@ main = do
 ## Exit codes
 
 There's a
-[well documented corner case](https://ghc.haskell.org/trac/ghc/ticket/9292)
+[well documented corner case](https://gitlab.haskell.org/ghc/ghc/-/issues/9292)
 in `waitForProcess` whereby multiple calls can end up in a race
 condition, and therefore a deadlock. Data.Conduit.Process works around
 this issue by not providing direct access to a
