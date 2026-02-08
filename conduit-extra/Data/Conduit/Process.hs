@@ -195,6 +195,9 @@ withCheckedProcessCleanup
     -> m b
 withCheckedProcessCleanup cp f = withRunInIO $ \run -> bracket
     (streamingProcess cp)
+    -- Note that the `bracket` cleanup does not need `waitForStreamingProcess`
+    -- to avoid the child becoming a zombie, because `streamingProcess`
+    -- already does that in a `forkIO` thread.
     (\(_, _, _, sph) -> terminateStreamingProcess sph >> closeStreamingProcessHandle sph)
     $ \(x, y, z, sph) -> do
         res <- run (f x y z)
