@@ -206,5 +206,7 @@ withCheckedProcessCleanup cp f = withRunInIO $ \run -> bracket
             else throwIO $ ProcessExitedUnsuccessfully cp ec
 
 
+-- This function does not use "Interruptible Operations" (see "Control.Exception"),
+-- so when used in `bracket` release actions, it cannot accidentlly be cancelled.
 terminateStreamingProcess :: MonadIO m => StreamingProcessHandle -> m ()
 terminateStreamingProcess = liftIO . terminateProcess . streamingProcessHandleRaw
