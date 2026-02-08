@@ -195,9 +195,9 @@ withCheckedProcessCleanup
     -> m b
 withCheckedProcessCleanup cp f = withRunInIO $ \run -> bracket
     (streamingProcess cp)
-    (\(_, _, _, sph) -> closeStreamingProcessHandle sph)
+    (\(_, _, _, sph) -> terminateStreamingProcess sph >> closeStreamingProcessHandle sph)
     $ \(x, y, z, sph) -> do
-        res <- run (f x y z) `onException` terminateStreamingProcess sph
+        res <- run (f x y z)
         ec <- waitForStreamingProcess sph
         if ec == ExitSuccess
             then return res
