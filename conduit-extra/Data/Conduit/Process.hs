@@ -123,6 +123,7 @@ sourceCmdWithConsumer cmd = sourceProcessWithConsumer (shell cmd)
 -- and the results collected from the @Consumer@s.
 --
 -- If an exception is raised by any of the streams,
+-- or an async exception is received,
 -- the process is terminated.
 --
 -- IO is required because the streams are run concurrently
@@ -139,23 +140,21 @@ sourceProcessWithStreams
   -> ConduitT ByteString Void m b -- ^stderr
   -> m (ExitCode, a, b)
 sourceProcessWithStreams cp producerStdin consumerStdout consumerStderr =
-  withUnliftIO $ \u -> do
-    (  (sinkStdin, closeStdin)
-     , (sourceStdout, closeStdout)
-     , (sourceStderr, closeStderr)
-     , sph) <- streamingProcess cp
-    let safeSinkStdin = sinkStdin `catchC` ignoreStdinClosed
-        safeCloseStdin = closeStdin `catch` ignoreStdinClosed
-    (_, resStdout, resStderr) <-
-      runConcurrently (
-        (,,)
-        <$> Concurrently ((unliftIO u $ runConduit $ producerStdin .| safeSinkStdin) `finally` safeCloseStdin)
-        <*> Concurrently (unliftIO u $ runConduit $ sourceStdout .| consumerStdout)
-        <*> Concurrently (unliftIO u $ runConduit $ sourceStderr .| consumerStderr))
-      `finally` (closeStdout >> closeStderr)
-      `onException` terminateStreamingProcess sph
-    ec <- waitForStreamingProcess sph
-    return (ec, resStdout, resStderr)
+  withUnliftIO $ \u -> bracket
+    (streamingProcess cp)
+    (\(_, _, _, sph) -> terminateStreamingProcess sph >> closeStreamingProcessHandle sph)
+    $ \((sinkStdin, closeStdin), (sourceStdout, closeStdout), (sourceStderr, closeStderr), sph) -> do
+      let safeSinkStdin = sinkStdin `catchC` ignoreStdinClosed
+          safeCloseStdin = closeStdin `catch` ignoreStdinClosed
+      (_, resStdout, resStderr) <-
+        runConcurrently (
+          (,,)
+          <$> Concurrently ((unliftIO u $ runConduit $ producerStdin .| safeSinkStdin) `finally` safeCloseStdin)
+          <*> Concurrently (unliftIO u $ runConduit $ sourceStdout .| consumerStdout)
+          <*> Concurrently (unliftIO u $ runConduit $ sourceStderr .| consumerStderr))
+        `finally` (closeStdout >> closeStderr)
+      ec <- waitForStreamingProcess sph
+      return (ec, resStdout, resStderr)
   where
     ignoreStdinClosed :: forall m. (MonadIO m) => IOError -> m ()
     ignoreStdinClosed e =
