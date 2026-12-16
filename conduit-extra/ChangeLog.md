@@ -1,5 +1,9 @@
 # ChangeLog for conduit-extra
 
+## 1.3.9
+
+* `Data.Conduit.Attoparsec`: fix positions when the parser looks ahead across a chunk boundary and then backtracks. Positions no longer depend on how the input is split into chunks.
+
 ## 1.3.8
 
 * Gracefully handle when a subprocess started using `Data.Conduit.Process.sourceProcessWithStreams` closes its stdin. Fixes [#523](https://github.com/snoyberg/conduit/issues/523)
