@@ -78,10 +78,11 @@ class AttoparsecInput a where
     isNull :: a -> Bool
     getLinesCols :: a -> Position
 
-    -- | Return the beginning of the first input with the length of
-    -- the second input removed. Assumes the second string is shorter
-    -- than the first.
-    stripFromEnd :: a -> a -> a
+    -- | Length of the input, in the units used by 'takeA'.
+    lengthA :: a -> Int
+
+    -- | The first @n@ units of the input.
+    takeA :: Int -> a -> a
 
 instance AttoparsecInput B.ByteString where
     parseA = Data.Attoparsec.ByteString.parse
@@ -93,7 +94,8 @@ instance AttoparsecInput B.ByteString where
         f (Position l c o) ch
           | ch == 10 = Position (l + 1) 0 (o + 1)
           | otherwise = Position l (c + 1) (o + 1)
-    stripFromEnd b1 b2 = B.take (B.length b1 - B.length b2) b1
+    lengthA = B.length
+    takeA = B.take
 
 instance AttoparsecInput T.Text where
     parseA = Data.Attoparsec.Text.parse
@@ -105,8 +107,10 @@ instance AttoparsecInput T.Text where
         f (Position l c o) ch
           | ch == '\n' = Position (l + 1) 0 (o + 1)
           | otherwise = Position l (c + 1) (o + 1)
-    stripFromEnd (TI.Text arr1 off1 len1) (TI.Text _ _ len2) =
-        TI.text arr1 off1 (len1 - len2)
+    -- Code units of the underlying array, not characters: both are O(1)
+    -- and only ever used together.
+    lengthA (TI.Text _ _ len) = len
+    takeA n (TI.Text arr off _) = TI.text arr off n
 
 -- | Convert an Attoparsec 'A.Parser' into a 'Sink'. The parser will
 -- be streamed bytes until it returns 'A.Done' or 'A.Fail'.
@@ -200,37 +204,46 @@ sinkParserPos
     => Position
     -> A.Parser a b
     -> ConduitT a o m (Either ParseError (Position, b))
-sinkParserPos pos0 p = sink empty pos0 (parseA p)
+sinkParserPos pos0 p = sink [] pos0 (parseA p)
   where
-    sink prev pos parser = await >>= maybe close push
+    -- @fed@ holds the chunks given to the parser so far, most recent
+    -- first, each with the position where it starts. @pos@ is where the
+    -- next chunk starts.
+    sink fed pos parser = await >>= maybe close push
       where
         push c
-            | isNull c  = sink prev pos parser
-            | otherwise = go False c $ parser c
+            | isNull c  = sink fed pos parser
+            | otherwise = go False ((c, pos) : fed) $ parser c
 
-        close = go True prev (feedA (parser empty) empty)
+        close = go True fed (feedA (parser empty) empty)
 
-        go end c (A.Done lo x) = do
-            let pos'
-                    | end       = pos
-                    | otherwise = addLinesCols prev pos
-                y = stripFromEnd c lo
-                pos'' = addLinesCols y pos'
-            unless (isNull lo) $ leftover lo
-            pos'' `seq` return $! Right (pos'', x)
-        go end c (A.Fail rest contexts msg) =
-            let x = stripFromEnd c rest
-                pos'
-                    | end       = pos
-                    | otherwise = addLinesCols prev pos
-                pos'' = addLinesCols x pos'
-             in pos'' `seq` return $! Left (ParseError contexts msg pos'')
-        go end c (A.Partial parser')
-            | end       = return $! Left DivergentParser
-            | otherwise =
-                pos' `seq` sink c pos' parser'
-              where
-                pos' = addLinesCols prev pos
+    go _ fed (A.Done lo x) = do
+        let pos' = endPos fed lo
+        unless (isNull lo) $ leftover lo
+        pos' `seq` return $! Right (pos', x)
+    go _ fed (A.Fail rest contexts msg) =
+        let pos' = endPos fed rest
+         in pos' `seq` return $! Left (ParseError contexts msg pos')
+    go end fed (A.Partial parser')
+        | end       = return $! Left DivergentParser
+        | otherwise = pos' `seq` sink fed pos' parser'
+      where
+        pos' = case fed of
+            (c, pos) : _ -> addLinesCols c pos
+            []           -> pos0
+
+    -- The position after the consumed input: the chunks fed, minus the
+    -- unconsumed rest. The rest can reach back past the last chunk, when
+    -- the parser looked ahead across a chunk boundary and then
+    -- backtracked.
+    endPos fed rest = dropEnd fed (lengthA rest)
+
+    dropEnd [] _ = pos0
+    dropEnd ((c, pos) : older) n
+        | n <= len  = addLinesCols (takeA (len - n) c) pos
+        | otherwise = dropEnd older (n - len)
+      where
+        len = lengthA c
 
     addLinesCols :: AttoparsecInput a => a -> Position -> Position
     addLinesCols x (Position lines cols off) =
