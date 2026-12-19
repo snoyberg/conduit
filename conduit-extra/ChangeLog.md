@@ -3,6 +3,7 @@
 ## 1.3.9
 
 * `Data.Conduit.Attoparsec`: fix positions when the parser looks ahead across a chunk boundary and then backtracks. Positions no longer depend on how the input is split into chunks.
+* `Data.Conduit.Attoparsec`: `conduitParser` and `conduitParserEither` keep parsing the rest of the current chunk, instead of handing it back with `leftover` after every parse. This makes them faster.
 
 ## 1.3.8
 
