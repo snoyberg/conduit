@@ -78,10 +78,11 @@ class AttoparsecInput a where
     isNull :: a -> Bool
     getLinesCols :: a -> Position
 
-    -- | Return the beginning of the first input with the length of
-    -- the second input removed. Assumes the second string is shorter
-    -- than the first.
-    stripFromEnd :: a -> a -> a
+    -- | Length of the input, in the units used by 'takeA'.
+    lengthA :: a -> Int
+
+    -- | The first @n@ units of the input.
+    takeA :: Int -> a -> a
 
 instance AttoparsecInput B.ByteString where
     parseA = Data.Attoparsec.ByteString.parse
@@ -93,7 +94,8 @@ instance AttoparsecInput B.ByteString where
         f (Position l c o) ch
           | ch == 10 = Position (l + 1) 0 (o + 1)
           | otherwise = Position l (c + 1) (o + 1)
-    stripFromEnd b1 b2 = B.take (B.length b1 - B.length b2) b1
+    lengthA = B.length
+    takeA = B.take
 
 instance AttoparsecInput T.Text where
     parseA = Data.Attoparsec.Text.parse
@@ -105,8 +107,10 @@ instance AttoparsecInput T.Text where
         f (Position l c o) ch
           | ch == '\n' = Position (l + 1) 0 (o + 1)
           | otherwise = Position l (c + 1) (o + 1)
-    stripFromEnd (TI.Text arr1 off1 len1) (TI.Text _ _ len2) =
-        TI.text arr1 off1 (len1 - len2)
+    -- Code units of the underlying array, not characters: both are O(1)
+    -- and only ever used together.
+    lengthA (TI.Text _ _ len) = len
+    takeA n (TI.Text arr off _) = TI.text arr off n
 
 -- | Convert an Attoparsec 'A.Parser' into a 'Sink'. The parser will
 -- be streamed bytes until it returns 'A.Done' or 'A.Fail'.
@@ -131,16 +135,7 @@ sinkParserEither = (fmap.fmap) snd . sinkParserPos (Position 1 1 0)
 --
 -- Since 0.5.0
 conduitParser :: (AttoparsecInput a, MonadThrow m) => A.Parser a b -> ConduitT a (PositionRange, b) m ()
-conduitParser parser =
-    conduit $ Position 1 1 0
-       where
-         conduit !pos = await >>= maybe (return ()) go
-             where
-               go x = do
-                   leftover x
-                   (!pos', !res) <- sinkParserPosErr pos parser
-                   yield (PositionRange pos pos', res)
-                   conduit pos'
+conduitParser = parseLoop throwM (\r x -> (r, x))
 {-# SPECIALIZE conduitParser
                    :: MonadThrow m
                    => A.Parser T.Text b
@@ -158,19 +153,7 @@ conduitParserEither
     :: (Monad m, AttoparsecInput a)
     => A.Parser a b
     -> ConduitT a (Either ParseError (PositionRange, b)) m ()
-conduitParserEither parser =
-    conduit $ Position 1 1 0
-  where
-    conduit !pos = await >>= maybe (return ()) go
-      where
-        go x = do
-          leftover x
-          eres <- sinkParserPos pos parser
-          case eres of
-            Left e -> yield $ Left e
-            Right (!pos', !res) -> do
-              yield $! Right (PositionRange pos pos', res)
-              conduit pos'
+conduitParserEither = parseLoop (yield . Left) (\r x -> Right (r, x))
 {-# SPECIALIZE conduitParserEither
                    :: Monad m
                    => A.Parser T.Text b
@@ -182,6 +165,81 @@ conduitParserEither parser =
 
 
 
+
+-- | Run a parser repeatedly over a stream, as 'conduitParser' and
+-- 'conduitParserEither' do.
+--
+-- When a parse ends inside a chunk, the next parse starts on the rest of
+-- that chunk directly, rather than pushing it back with 'leftover' and
+-- awaiting it again.
+parseLoop
+    :: (AttoparsecInput a, Monad m)
+    => (ParseError -> ConduitT a o m ())
+    -> (PositionRange -> b -> o)
+    -> A.Parser a b
+    -> ConduitT a o m ()
+parseLoop onError out parser = next (Position 1 1 0)
+  where
+    -- Wait for input to start the next parse at @pos@.
+    next !pos = await >>= maybe (return ()) (start pos)
+
+    start !pos c = step pos [(c, pos)] (parseA parser c)
+
+    -- Continue the parse that started at @pos@. @fed@ holds the chunks
+    -- given to the parser so far, most recent first, each with the
+    -- position where it starts.
+    step !pos fed res = case res of
+        A.Done lo x -> do
+            let !pos' = endPos pos fed lo
+            yield $! out (PositionRange pos pos') x
+            if isNull lo then next pos' else start pos' lo
+        A.Fail rest contexts msg ->
+            onError $! ParseError contexts msg (endPos pos fed rest)
+        A.Partial k -> await >>= maybe (close pos fed (feedA res empty)) push
+          where
+            push c
+                | isNull c  = step pos fed res
+                | otherwise = step pos ((c, chunkEnd fed) : fed) (k c)
+
+    -- The input has ended, and the parser has been told so.
+    close !pos fed res = case res of
+        A.Done lo x -> do
+            let !pos' = endPos pos fed lo
+            yield $! out (PositionRange pos pos') x
+            unless (isNull lo) $
+                close pos' [(lo, pos')] (feedA (parseA parser lo) empty)
+        A.Fail rest contexts msg ->
+            onError $! ParseError contexts msg (endPos pos fed rest)
+        A.Partial _ -> onError DivergentParser
+
+    chunkEnd ((c, p) : _) = addLinesCols c p
+    chunkEnd []           = Position 1 1 0
+{-# INLINE parseLoop #-}
+
+-- | The position after the consumed input: the chunks fed, minus the
+-- unconsumed rest. The rest can reach back past the last chunk, when
+-- the parser looked ahead across a chunk boundary and then backtracked.
+-- @pos0@ is where the input started.
+endPos :: AttoparsecInput a => Position -> [(a, Position)] -> a -> Position
+endPos pos0 fed0 rest = dropEnd fed0 (lengthA rest)
+  where
+    dropEnd [] _ = pos0
+    dropEnd ((c, pos) : older) n
+        | n <= len  = addLinesCols (takeA (len - n) c) pos
+        | otherwise = dropEnd older (n - len)
+      where
+        len = lengthA c
+{-# INLINE endPos #-}
+
+addLinesCols :: AttoparsecInput a => a -> Position -> Position
+addLinesCols x (Position lines cols off) =
+    lines' `seq` cols' `seq` off' `seq` Position lines' cols' off'
+  where
+    Position dlines dcols doff = getLinesCols x
+    lines' = lines + dlines
+    cols' = (if dlines > 0 then 1 else cols) + dcols
+    off' = off + doff
+{-# INLINE addLinesCols #-}
 
 sinkParserPosErr
     :: (AttoparsecInput a, MonadThrow m)
@@ -200,44 +258,31 @@ sinkParserPos
     => Position
     -> A.Parser a b
     -> ConduitT a o m (Either ParseError (Position, b))
-sinkParserPos pos0 p = sink empty pos0 (parseA p)
+sinkParserPos pos0 p = sink [] pos0 (parseA p)
   where
-    sink prev pos parser = await >>= maybe close push
+    -- @fed@ holds the chunks given to the parser so far, most recent
+    -- first, each with the position where it starts. @pos@ is where the
+    -- next chunk starts.
+    sink fed pos parser = await >>= maybe close push
       where
         push c
-            | isNull c  = sink prev pos parser
-            | otherwise = go False c $ parser c
+            | isNull c  = sink fed pos parser
+            | otherwise = go False ((c, pos) : fed) $ parser c
 
-        close = go True prev (feedA (parser empty) empty)
+        close = go True fed (feedA (parser empty) empty)
 
-        go end c (A.Done lo x) = do
-            let pos'
-                    | end       = pos
-                    | otherwise = addLinesCols prev pos
-                y = stripFromEnd c lo
-                pos'' = addLinesCols y pos'
-            unless (isNull lo) $ leftover lo
-            pos'' `seq` return $! Right (pos'', x)
-        go end c (A.Fail rest contexts msg) =
-            let x = stripFromEnd c rest
-                pos'
-                    | end       = pos
-                    | otherwise = addLinesCols prev pos
-                pos'' = addLinesCols x pos'
-             in pos'' `seq` return $! Left (ParseError contexts msg pos'')
-        go end c (A.Partial parser')
-            | end       = return $! Left DivergentParser
-            | otherwise =
-                pos' `seq` sink c pos' parser'
-              where
-                pos' = addLinesCols prev pos
-
-    addLinesCols :: AttoparsecInput a => a -> Position -> Position
-    addLinesCols x (Position lines cols off) =
-        lines' `seq` cols' `seq` off' `seq` Position lines' cols' off'
+    go _ fed (A.Done lo x) = do
+        let pos' = endPos pos0 fed lo
+        unless (isNull lo) $ leftover lo
+        pos' `seq` return $! Right (pos', x)
+    go _ fed (A.Fail rest contexts msg) =
+        let pos' = endPos pos0 fed rest
+         in pos' `seq` return $! Left (ParseError contexts msg pos')
+    go end fed (A.Partial parser')
+        | end       = return $! Left DivergentParser
+        | otherwise = pos' `seq` sink fed pos' parser'
       where
-        Position dlines dcols doff = getLinesCols x
-        lines' = lines + dlines
-        cols' = (if dlines > 0 then 1 else cols) + dcols
-        off' = off + doff
+        pos' = case fed of
+            (c, pos) : _ -> addLinesCols c pos
+            []           -> pos0
 {-# INLINE sinkParserPos #-}

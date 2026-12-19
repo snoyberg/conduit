@@ -14,6 +14,7 @@ import qualified Data.Attoparsec.Text
 import           Data.Conduit
 import           Data.Conduit.Attoparsec
 import qualified Data.Conduit.List                as CL
+import           Data.String                      (IsString, fromString)
 
 spec :: Spec
 spec = describe "Data.Conduit.AttoparsecSpec" $ do
@@ -174,3 +175,33 @@ spec = describe "Data.Conduit.AttoparsecSpec" $ do
                 , (2, 1, 7, 2, 3, 9, "hi")
                 , (2, 3, 9, 2, 5, 11, "hi")
                 ]
+
+    describe "positions across chunk boundaries" $ do
+        -- The first alternative reads two chunks ahead and fails; the
+        -- second consumes only the "a". The rest the parser leaves
+        -- behind is longer than the last chunk.
+        let pText = (Data.Attoparsec.Text.string "a\nb" <|> Data.Attoparsec.Text.string "a")
+                <|> Data.Attoparsec.Text.string "\nx"
+            pBS = (Data.Attoparsec.ByteString.Char8.string "a\nb" <|> Data.Attoparsec.ByteString.Char8.string "a")
+                <|> Data.Attoparsec.ByteString.Char8.string "\nx"
+            expected :: IsString s => [(PositionRange, s)]
+            expected =
+                [ (PositionRange (Position 1 1 0) (Position 1 2 1), "a")
+                , (PositionRange (Position 1 2 1) (Position 2 2 3), "\nx")
+                ]
+        it "works for text" $ do
+            results <- runConduit $ CL.sourceList ["a", "\n", "x"]
+                .| conduitParser pText .| CL.consume
+            results `shouldBe` expected
+        it "works for bytestring" $ do
+            results <- runConduit $ CL.sourceList ["a", "\n", "x"]
+                .| conduitParser pBS .| CL.consume
+            results `shouldBe` expected
+        it "does not depend on how the input is split" $ do
+            let input = "a\nxa\nxa\nx" :: String
+                splits = [ [take n input, drop n input] | n <- [1 .. length input - 1] ]
+                run chunks = runConduit $ CL.sourceList (map fromString chunks)
+                    .| conduitParser pBS .| CL.consume
+            whole <- run [input]
+            forM_ splits $ \chunks -> run chunks `shouldReturn` whole
+            forM_ [map (: []) input] $ \chunks -> run chunks `shouldReturn` whole
